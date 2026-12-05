@@ -45,6 +45,10 @@ export default defineConfig({
           label: 'Linux',
           items: [{ autogenerate: { directory: 'linux' } }],
         },
+        {
+          label: '虚拟化',
+          items: [{ autogenerate: { directory: 'virtualization' } }],
+        },
       ],
     }),
   ],

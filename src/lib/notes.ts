@@ -52,20 +52,12 @@ interface PathModule {
 }
 
 const CATEGORY_MAP: Record<string, { label: string; tone: CategoryTone }> = {
-  proxy: { label: '网络代理', tone: 'green' },
-  network: { label: '网络与路由', tone: 'green' },
+  'network-proxy': { label: '网络代理', tone: 'green' },
   virtualization: { label: '虚拟化', tone: 'blue' },
-  vm: { label: '虚拟化', tone: 'blue' },
-  pve: { label: 'Proxmox VE', tone: 'blue' },
   docker: { label: '容器化', tone: 'blue' },
   linux: { label: 'Linux', tone: 'orange' },
-  ops: { label: '系统运维', tone: 'orange' },
   homelab: { label: '家庭服务器', tone: 'purple' },
-  server: { label: '家庭服务器', tone: 'purple' },
   nas: { label: 'NAS 与存储', tone: 'purple' },
-  selfhost: { label: '自托管服务', tone: 'purple' },
-  guides: { label: '实践指南', tone: 'green' },
-  reference: { label: '技术参考', tone: 'blue' },
 }
 
 const FALLBACK_TONES: CategoryTone[] = ['green', 'blue', 'orange', 'purple']
