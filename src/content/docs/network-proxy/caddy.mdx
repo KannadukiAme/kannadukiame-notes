@@ -1,0 +1,266 @@
+---
+title: Caddy
+description: Caddy 作为家庭服务器的反向代理服务，本文主要记录结合 Cloudflare DNS 插件为内网域名配置通配符 HTTPS 证书、反向代理与常见问题排查的实践方法。
+---
+
+Caddy 是一个使用 Go 编写、默认支持自动 HTTPS 的现代化开源 Web 服务器与反向代理工具，配置简洁，非常适合作为家庭局域网（Homelab）的统一入口。
+
+## 前置准备
+
+在家庭服务器中使用内网域名并签发可信 HTTPS 证书，通常不需要开放公网 80/443 端口，而是通过 **ACME DNS-01** 验证完成签发。
+
+1. 拥有一个托管在 Cloudflare 的域名（下文以 `example.com` 为例）。
+2. 在 Cloudflare 控制台创建一个 API Token，权限选择 `Zone -> DNS -> Edit`，作用区域选择对应域名。
+3. 在内网主机或 PVE LXC 容器中安装带 `cloudflare` DNS 模块的 Caddy。
+
+:::tip
+PVE 环境下可直接使用 Community Scripts 创建 Caddy LXC 容器，再按需补充 Cloudflare DNS 插件。
+:::
+
+如果通过系统包管理器安装了官方标准版 Caddy，可以直接在线安装 Cloudflare DNS 插件：
+
+```bash
+caddy add-package github.com/caddy-dns/cloudflare
+```
+
+检查插件是否已正确编译进当前二进制文件：
+
+```bash
+/usr/bin/caddy list-modules | grep cloudflare
+```
+
+输出中包含 `dns.providers.cloudflare` 即表示插件就绪。
+
+## 配置 Cloudflare API Token
+
+不建议将 API Token 明文写入 `Caddyfile`，推荐通过独立的环境变量文件配合 systemd 注入。
+
+:::caution
+Token 值两端**不要**加引号或大括号，也不要把包含真实 Token 的 `.env` 文件提交到 Git 仓库。
+:::
+
+创建环境变量文件并限制访问权限：
+
+```bash
+cat <<'EOF' > /etc/caddy/caddy.env
+CF_API_TOKEN=your_cloudflare_api_token
+EOF
+
+chown root:caddy /etc/caddy/caddy.env
+chmod 640 /etc/caddy/caddy.env
+```
+
+创建 systemd override 配置，让 `caddy.service` 启动时加载该文件：
+
+```bash
+mkdir -p /etc/systemd/system/caddy.service.d
+cat <<'EOF' > /etc/systemd/system/caddy.service.d/override.conf
+[Service]
+EnvironmentFile=/etc/caddy/caddy.env
+EOF
+```
+
+重载 systemd 配置并确认 override 已生效：
+
+```bash
+systemctl daemon-reload
+systemctl show caddy --property=DropInPaths,EnvironmentFiles
+```
+
+输出中能看到 `/etc/systemd/system/caddy.service.d/override.conf` 与 `/etc/caddy/caddy.env` 即配置正确。
+
+## 配置内网反向代理
+
+家庭服务器场景推荐采用 **通配符证书（`*.example.com`）+ 单站点块路由** 的方案：
+
+- 仅需申请和维护一张泛域名证书，新增内网服务时无需重新触发 ACME 验证。
+- 避免 `pve`、`pbs`、`vw` 等敏感内网子域名记录暴露在公开的证书透明度（CT）日志中。
+- Caddy 会自动处理 HTTP 到 HTTPS 的跳转，并原生支持 WebSocket（如 PVE noVNC、容器终端、SignalR 等）。
+
+编辑 `/etc/caddy/Caddyfile`：
+
+```text "dns cloudflare" "tls_insecure_skip_verify"
+*.example.com {
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+	}
+
+	# 文件服务（如 Copyparty）- 透传客户端真实 IP
+	@copyparty host copyparty.example.com
+	handle @copyparty {
+		reverse_proxy http://192.168.2.4:3923 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# 容器管理（如 Dockhand）- 关闭响应缓冲，保证实时日志流输出
+	@dockhand host dockhand.example.com
+	handle @dockhand {
+		reverse_proxy http://192.168.2.4:3000 {
+			flush_interval -1
+		}
+	}
+
+	# 普通 HTTP 服务（如 Kavita）
+	@kavita host kavita.example.com
+	handle @kavita {
+		reverse_proxy http://192.168.2.4:5000
+	}
+
+	# Proxmox VE - 上游为自签名 HTTPS，需跳过上游证书校验
+	@pve host pve.example.com
+	handle @pve {
+		reverse_proxy https://192.168.2.2:8006 {
+			transport http {
+				tls_insecure_skip_verify
+			}
+		}
+	}
+
+	# Proxmox Backup Server - 上游为自签名 HTTPS
+	@pbs host pbs.example.com
+	handle @pbs {
+		reverse_proxy https://192.168.2.3:8007 {
+			transport http {
+				tls_insecure_skip_verify
+			}
+		}
+	}
+
+	# Vaultwarden - 启用压缩并透传真实 IP
+	@vw host vw.example.com
+	handle @vw {
+		encode zstd gzip
+		reverse_proxy http://192.168.2.4:8000 {
+			header_up X-Real-IP {remote_host}
+		}
+	}
+
+	# 未匹配的子域名直接断开连接
+	handle {
+		abort
+	}
+}
+```
+
+### 上游配置要点说明
+
+- **自签名 HTTPS 后端（PVE / PBS）**：Proxmox 默认使用自签名证书，反代时必须在 `reverse_proxy` 内配置 `transport http { tls_insecure_skip_verify }`，否则 Caddy 会在 TLS 握手阶段报错。
+- **实时流式日志（Dockhand 等）**：增加 `flush_interval -1` 可禁用响应缓冲，避免容器日志或 SSE 流延迟输出；大文件下载类服务（如 Copyparty）保持默认缓冲即可，传输效率更高。
+- **真实客户端 IP（Vaultwarden / Copyparty）**：添加 `header_up X-Real-IP {remote_host}` 便于后端日志记录真实访问来源。
+- **未定义子域名兜底**：在通配符站点块末尾加上 `handle { abort }`，防止访问未配置的子域名时产生意外响应。
+
+## 校验与启动
+
+在终端手动校验配置时，记得通过 `--envfile` 传入环境变量文件：
+
+```bash
+caddy validate --envfile /etc/caddy/caddy.env --config /etc/caddy/Caddyfile
+```
+
+校验通过后启动或重启服务：
+
+```bash
+systemctl restart caddy
+systemctl status caddy
+```
+
+查看实时日志，观察通配符证书的 DNS-01 申请过程（首次签发通常耗时 10~30 秒）：
+
+```bash
+journalctl -u caddy -f
+```
+
+日志中出现如下信息即表示通配符证书签发成功：
+
+```text "certificate obtained successfully"
+{"level":"info","logger":"tls.obtain","msg":"certificate obtained successfully","identifier":"*.example.com","issuer":"acme-v02.api.letsencrypt.org-directory"}
+```
+
+## 内网 DNS 解析配置
+
+证书签发成功后，还需要让局域网设备将 `*.example.com` 解析到 Caddy 所在的内网 IP（例如 `192.168.2.6`），常见有两种做法：
+
+### 方式一：直接在 Cloudflare 解析到内网 IP（推荐）
+
+1. 在 Cloudflare DNS 添加一条 `A` 记录：`*.example.com -> 192.168.2.6`，并**关闭代理（仅 DNS / 灰云）**。
+2. 不需要在软路由配置本地 DNS 重写。
+
+:::note
+如果软路由（如 OpenWrt 的 `dnsmasq`）开启了 **DNS 重绑定保护（Rebind protection）**，路由器会主动丢弃公网 DNS 返回的 `192.168.x.x` 私有地址，需要将 `example.com` 加入重绑定保护白名单。
+:::
+
+### 方式二：在软路由配置本地 DNS 重写
+
+如果希望通过软路由做局域网分流解析，务必**只重写 `A` 记录，不要拦截 `SOA` 和 `TXT` 查询**，否则会导致 Caddy 无法完成 DNS-01 校验与自动续期：
+
+- **AdGuard Home**：不要在「DNS 重写」中直接写 `*.example.com`，改在「过滤器 -> 自定义过滤规则」里仅匹配 `A` 记录并放行 `_acme-challenge`：
+
+```text
+||example.com^$dnsrewrite=NOERROR;A;192.168.2.6,dnstype=A
+@@||_acme-challenge.example.com^
+```
+
+- **OpenWrt `dnsmasq`**：避免使用泛域名 `address=/.example.com/192.168.2.6`（会截断整域的 `SOA`/`TXT` 查询），改为为各个子域名单独配置主机名映射。
+
+## 常见问题排查
+
+### 报错 `API token '' appears invalid`
+
+启动或校验时出现如下报错：
+
+```text "API token '' appears invalid"
+provision dns.providers.cloudflare: API token '' appears invalid; ensure it's correctly entered and not wrapped in braces nor quotes
+```
+
+这表示 Caddy 进程启动时没有读到 `CF_API_TOKEN`（展开为空字符串），通常有以下原因：
+
+1. `/etc/systemd/system/caddy.service.d/override.conf` 未创建，或创建后漏执行了 `systemctl daemon-reload`。
+2. 在 shell 中直接执行 `caddy validate --config /etc/caddy/Caddyfile` 时未带 `--envfile /etc/caddy/caddy.env`。
+3. 只在当前终端 `export` 了环境变量，但 systemd 服务运行在独立环境中无法继承。
+
+可通过以下命令确认 systemd 是否已挂载环境变量文件：
+
+```bash
+systemctl show caddy --property=DropInPaths,EnvironmentFiles
+ls -la /etc/caddy/caddy.env /etc/systemd/system/caddy.service.d/
+```
+
+### 报错 `could not determine zone ... SERVFAIL`
+
+证书申请阶段出现如下报错：
+
+```text "could not determine zone" "SERVFAIL"
+[*.example.com] solving challenges: presenting for challenge: could not determine zone for domain "_acme-challenge.example.com": unexpected response code 'SERVFAIL' for _acme-challenge.example.com.
+```
+
+这在家庭软路由环境中非常典型：**软路由开启了出站 53 端口 DNS 强制劫持，同时对 `*.example.com` 配置了本地泛重写**，导致 Caddy 查询权威 `SOA` 记录时被软路由拦截或超时。
+
+可在 Caddy 主机上用 `dig` 快速验证：
+
+```bash
+# 走默认 53 端口（被软路由劫持时通常会超时或无 SOA 返回）
+dig SOA example.com +time=2 +tries=1
+
+# 走非 53 端口公共 DNS 测试（正常应返回 Cloudflare 的 NS/SOA 记录）
+dig @208.67.222.222 -p 5353 SOA example.com +time=2 +tries=1
+```
+
+解决方式有两种：
+
+1. **根本解决（推荐）**：按上文「内网 DNS 解析配置」修正软路由规则，或在软路由中放行 Caddy 主机 IP 的 53 端口出站并为其配置公网 DNS。确认 `dig SOA example.com +short` 能正常返回 `*.ns.cloudflare.com.` 后，Caddyfile 无需任何额外配置。
+2. **绕过 53 端口劫持**：如果暂时不便调整软路由，可在 `Caddyfile` 的 `tls` 块中显式指定非 53 端口的公共解析器（如 OpenDNS 的 `5353` 端口）：
+
+```text "resolvers 208.67.222.222:5353 208.67.220.220:5353"
+	tls {
+		dns cloudflare {env.CF_API_TOKEN}
+		resolvers 208.67.222.222:5353 208.67.220.220:5353
+	}
+```
+
+## 参考链接
+
+- [Caddy 官方文档](https://caddyserver.com/docs/)
+- [Caddyfile Common Patterns - Wildcard certificates](https://caddyserver.com/docs/caddyfile/patterns#wildcard-certificates)
+- [caddy-dns/cloudflare](https://github.com/caddy-dns/cloudflare)
+- [Community Scripts - Caddy LXC](https://community-scripts.org/scripts/caddy)
