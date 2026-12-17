@@ -176,10 +176,89 @@ experimental {
 
 ### DNS
 
-国内域名走阿里 DNS 或者宽带运营商提供的 DNS，国外域名走 Cloudflare DoH，自建局域网域名走 dnsmasq
+国内域名走阿里 DNS 或者宽带运营商提供的 DNS，国外域名走 Cloudflare DoH。对于自建局域网泛域名（如 `*.yourdomain.com`），有两种常见处理方式：由 `honk` 通过 `use_host` 本地直接应答（推荐），或者转发给路由器本机的 `dnsmasq`。
+
+<Tabs>
+  <TabItem label="use_host 本地直接应答（推荐）">
+
+相比转发给 `dnsmasq` 或回落到上游 DoH，通过 `use_host` 加载本地规则文件可以让 `honk` 在 DNS 流水线最前端直接从内存快照应答：
+
+- **零上游网络 I/O**：不经过代理或外网 DNS，断网或代理节点抖动时内网服务依然正常解析。
+- **自动处理 IPv6 空应答**：规则中仅配置 IPv4 地址时，客户端查询 `AAAA` 会直接返回 `NOERROR` 空应答，无需额外编写 `qtype(aaaa) -> reject`。
+- **支持泛域名匹配**：支持 OxiDNS 兼容规则语法，突破标准 `/etc/hosts` 不支持泛域名的限制。
+
+1. 在 `/etc/honk/data/` 下创建规则文件（OpenWrt 的 `/lib/upgrade/keep.d/honk` 默认保留 `/etc/honk/data/`，执行 `sysupgrade` 升级时不会丢失）：
+
+```bash
+cat <<'EOF' > /etc/honk/data/hosts
+# 内网泛域名指向反代服务器
+domain:yourdomain.com 192.168.1.10
+EOF
+```
+
+2. 在 `/etc/honk/config.dae` 的 `dns` 块中添加 `use_host`：
+
+```
+dns {
+    use_host: '/etc/honk/data/hosts'
+    upstream {
+        local: 'udp://223.5.5.5:53' -> direct
+        # 使用 IP 形式的 DoH 可避免启动阶段的 bootstrap DNS 解析依赖
+        proxy: 'https://1.1.1.1/dns-query' -> proxy
+    }
+    routing {
+        request {
+            qname(geosite: private, suffix: lan) -> local
+            qname(geosite: cn) -> local
+            fallback: proxy
+        }
+        response {
+            fallback: accept
+        }
+    }
+}
+```
+
+3. 热重载配置并检查日志：
+
+```bash
+honk-core reload
+logread -e honk | tail -n 20
+```
+
+日志出现 `SIGHUP reload applied` 即表示重载生效。
+
+4. 在局域网客户端验证（将 `192.168.1.1` 替换为路由器 LAN IP）：
+
+```bash
+# 验证 A 记录：应直接返回内网 IP，TTL 为 60
+nslookup -debug -type=A test.yourdomain.com 192.168.1.1
+
+# 验证 AAAA 记录：应直接返回 NOERROR 空应答，且无上游 SOA 记录
+nslookup -debug -type=AAAA test.yourdomain.com 192.168.1.1
+```
+
+:::note[use_host 规则语法速查]
+`use_host` 可在 `dns` 块中重复配置多条：
+- `use_host: true`：加载系统 `/etc/hosts`（标准 `IP 域名` 格式，不支持泛域名）。
+- `use_host: '/path/to/hosts'`：加载自定义 OxiDNS 兼容规则文件（格式为 `匹配规则 IP [IP...]`；相对路径会按 `global.data_dir` → `/var/share/honk` → 当前目录顺序查找）。
+
+常用规则前缀：
+- `domain:yourdomain.com 192.168.1.10`：匹配 `yourdomain.com` 及所有子域名 `*.yourdomain.com`（推荐）。
+- `full:app.yourdomain.com 192.168.1.10`：仅精确匹配指定域名。
+- `regexp:(?i)^.+\.yourdomain\.com$ 192.168.1.10`：仅匹配子域名，不包含根域名。
+:::
+
+:::tip[配套注意事项]
+- 确保下方 `routing` 规则顶部保留 `dip(geoip:private) && !dport(53) -> direct(must)`（或 `dip(geoip:private) -> direct`），保证解析到内网 IP 的流量直连而不进入代理。
+- 局域网设备经 `br-lan` 发起的 DNS 查询由 `honk` eBPF 直接拦截并应答；若在路由器本机直接向 `127.0.0.1:53` 测试，请求会走 OpenWrt 自带的 `dnsmasq`，开启 `rebind_protection` 时上游返回的私网 IP 会被拦截，属正常现象。
+:::
+
+  </TabItem>
+  <TabItem label="转发至 dnsmasq">
 
 :::tip
-如果不需要自建局域网域名解析，可以删除 dnsmasq 以及 yourdomain.com 的相关配置。
+如果不需要自建局域网域名解析，可以删除 `dnsmasq` 以及 `yourdomain.com` 的相关配置。
 :::
 
 ```
@@ -203,6 +282,9 @@ dns {
     }
 }
 ```
+
+  </TabItem>
+</Tabs>
 
 ### 路由
 
